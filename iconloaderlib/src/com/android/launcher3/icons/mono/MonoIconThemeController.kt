@@ -21,9 +21,8 @@ import android.app.ActivityThread
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Bitmap.Config.ALPHA_8
+import android.graphics.Bitmap.Config.ARGB_8888
 import android.graphics.Bitmap.Config.HARDWARE
-import android.graphics.BlendMode.SRC_IN
-import android.graphics.BlendModeColorFilter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Path
@@ -34,6 +33,9 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.InsetDrawable
 import android.os.Build
+import android.util.Log
+import androidx.core.graphics.BlendModeColorFilterCompat
+import androidx.core.graphics.BlendModeCompat
 import app.lawnchair.icons.shouldForceMonochrome
 import com.android.launcher3.Flags
 import com.android.launcher3.icons.BaseIconFactory
@@ -132,14 +134,28 @@ class MonoIconThemeController(
         if (monoDrawable == null) {
             info?.themedBitmap?.let { themedBitmap ->
                 if (themedBitmap is MonoThemedBitmap) {
+                    val bitmap = themedBitmap.mono
+                    val drawableBitmap =
+                        if (bitmap.config == HARDWARE) {
+                            // AdaptiveIconDrawable may rasterize layers on a software canvas.
+                            bitmap.copy(ARGB_8888, false) ?: run {
+                                Log.w("LC-MonoIconThemeController", "Unable to copy themed icon to software bitmap")
+                                return originalIcon
+                            }
+                        } else {
+                            bitmap
+                        }
                     // Inject a previously generated monochrome icon
                     // Use BitmapDrawable instead of FastBitmapDrawable so that the colorState is
                     // preserved in constantState
                     // Inset the drawable according to the AdaptiveIconDrawable layers
                     monoDrawable =
                         InsetDrawable(
-                            BitmapDrawable(themedBitmap.mono).apply {
-                                colorFilter = BlendModeColorFilter(colors[1], SRC_IN)
+                            BitmapDrawable(drawableBitmap).apply {
+                                colorFilter = BlendModeColorFilterCompat.createBlendModeColorFilterCompat(
+                                    colors[1],
+                                    BlendModeCompat.SRC_IN,
+                                )
                             },
                             AdaptiveIconDrawable.getExtraInsetFraction() / 2,
                         )
