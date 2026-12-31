@@ -38,6 +38,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.View;
 
 import androidx.annotation.NonNull;
 import androidx.core.graphics.BlendModeColorFilterCompat;
@@ -48,6 +49,7 @@ import com.android.launcher3.icons.mono.ThemedIconDrawable;
 
 import java.util.Calendar;
 import java.util.Objects;
+import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntFunction;
 
@@ -64,12 +66,14 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
 
     private static final String TAG = "ClockDrawableWrapper";
 
-    private static final boolean DISABLE_SECONDS = false; // pE-TODO: Enable/Disable second hand of clock drawable via prefs
+    public static final int MODE_OFF = 0;
+    public static final int MODE_MINUTES = 1;
+    public static final int MODE_SECONDS = 2;
     private static final int NO_COLOR = -1;
 
     // Time after which the clock icon should check for an update. The actual invalidate
     // will only happen in case of any change.
-    public static final long TICK_MS = DISABLE_SECONDS ? TimeUnit.MINUTES.toMillis(1) : 200L;
+    public static final long TICK_MS = TimeUnit.SECONDS.toMillis(1);
 
     private static final String LAUNCHER_PACKAGE = "com.android.launcher3";
     private static final String ROUND_ICON_METADATA_KEY = LAUNCHER_PACKAGE
@@ -117,13 +121,18 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
      * if it is unable to load.
      */
     public static ClockDrawableWrapper forPackage(Context context, String pkg, int iconDpi) {
+        return forPackage(context, pkg, iconDpi, MODE_SECONDS);
+    }
+
+    public static ClockDrawableWrapper forPackage(Context context, String pkg, int iconDpi, int mode) {
+        if (mode == MODE_OFF) return null;
         try {
             PackageManager pm = context.getPackageManager();
             ApplicationInfo appInfo =  pm.getApplicationInfo(pkg,
                     PackageManager.MATCH_UNINSTALLED_PACKAGES | PackageManager.GET_META_DATA);
             Resources res = pm.getResourcesForApplication(appInfo);
             return forExtras(appInfo.metaData, resId -> CustomAdaptiveIconDrawable.wrapNonNull(
-                Objects.requireNonNull(res.getDrawableForDensity(resId, iconDpi))));
+                Objects.requireNonNull(res.getDrawableForDensity(resId, iconDpi))), mode);
         } catch (Exception e) {
             Log.d(TAG, "Unable to load clock drawable info", e);
         }
@@ -132,7 +141,12 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
 
     public static ClockDrawableWrapper forExtras(
             Bundle metadata, IntFunction<Drawable> drawableProvider) {
-        if (metadata == null) {
+        return forExtras(metadata, drawableProvider, MODE_SECONDS);
+    }
+
+    public static ClockDrawableWrapper forExtras(
+            Bundle metadata, IntFunction<Drawable> drawableProvider, int mode) {
+        if (metadata == null || mode == MODE_OFF) {
             return null;
         }
         int drawableId = metadata.getInt(ROUND_ICON_METADATA_KEY, 0);
@@ -157,22 +171,32 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
             defaultSecond
         );
         
-        return forMeta(0, clockMetadata, () -> drawableProvider.apply(drawableId));
+        return forMeta(0, clockMetadata, () -> drawableProvider.apply(drawableId), mode);
     }
     
     public static ClockDrawableWrapper forMeta(
         @Deprecated(since = "Not used, kept for compatibility reason.") int targetSdkVersion,
         @NonNull ClockMetadata metadata, Supplier<Drawable> drawableProvider) {
-        Drawable drawable = drawableProvider.get().mutate();
+        return forMeta(targetSdkVersion, metadata, drawableProvider, MODE_SECONDS);
+    }
+
+    public static ClockDrawableWrapper forMeta(int targetSdkVersion,
+            @NonNull ClockMetadata metadata, Supplier<Drawable> drawableProvider, int mode) {
+        if (mode == MODE_OFF) return null;
+        Drawable original = drawableProvider.get();
+        if (original == null) return null;
+        Drawable drawable = original.mutate();
         if (!(drawable instanceof AdaptiveIconDrawable)) {
             return null;
         }
         AdaptiveIconDrawable aid = (AdaptiveIconDrawable) drawable;
+        if (!(aid.getForeground() instanceof LayerDrawable)
+                || aid.getConstantState() == null || aid.getBackground() == null
+                || aid.getBackground().getConstantState() == null) return null;
 
         ClockDrawableWrapper wrapper = new ClockDrawableWrapper(aid);
         AnimationInfo info = wrapper.mAnimationInfo;
 
-        info.baseDrawableState = drawable.getConstantState();
         info.hourLayerIndex = metadata.getHourLayerIndex();
         info.minuteLayerIndex = metadata.getMinuteLayerIndex();
         info.secondLayerIndex = metadata.getSecondLayerIndex();
@@ -191,14 +215,34 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
         }
         if (info.secondLayerIndex < 0 || info.secondLayerIndex >= layerCount) {
             info.secondLayerIndex = INVALID_VALUE;
-        } else if (DISABLE_SECONDS) {
-            foreground.setDrawable(info.secondLayerIndex, null);
+        }
+        // Capture the modified state, so minutes-only icons do not resurrect the second hand
+        // when a cached drawable is instantiated on another page.
+        Drawable mono = aid instanceof CustomAdaptiveIconDrawable
+                ? ((CustomAdaptiveIconDrawable) aid).getMonochrome()
+                : ATLEAST_T ? aid.getMonochrome() : null;
+        if (mode == MODE_MINUTES && info.secondLayerIndex != INVALID_VALUE) {
+            foreground.setDrawable(info.secondLayerIndex, new ColorDrawable(Color.TRANSPARENT));
+            if (mono instanceof LayerDrawable
+                    && info.secondLayerIndex < ((LayerDrawable) mono).getNumberOfLayers()) {
+                ((LayerDrawable) mono).setDrawable(info.secondLayerIndex,
+                        new ColorDrawable(Color.TRANSPARENT));
+            }
             info.secondLayerIndex = INVALID_VALUE;
         }
-
-        if (ATLEAST_T && aid.getMonochrome() instanceof LayerDrawable) {
-            wrapper.mThemeInfo = info.copyForIcon(new AdaptiveIconDrawable(
-                    new ColorDrawable(Color.WHITE), aid.getMonochrome().mutate()));
+        if (info.hourLayerIndex == INVALID_VALUE && info.minuteLayerIndex == INVALID_VALUE
+                && info.secondLayerIndex == INVALID_VALUE) return null;
+        info.baseDrawableState = drawable.getConstantState();
+        if (info.baseDrawableState == null) return null;
+        if (mono instanceof LayerDrawable && mono.getConstantState() != null) {
+            LayerDrawable layers = (LayerDrawable) mono;
+            int count = layers.getNumberOfLayers();
+            if ((info.hourLayerIndex == INVALID_VALUE || info.hourLayerIndex < count)
+                    && (info.minuteLayerIndex == INVALID_VALUE || info.minuteLayerIndex < count)
+                    && (info.secondLayerIndex == INVALID_VALUE || info.secondLayerIndex < count)) {
+                wrapper.mThemeInfo = info.copyForIcon(new AdaptiveIconDrawable(
+                        new ColorDrawable(Color.WHITE), mono.mutate()));
+            }
         }
         info.applyTime(Calendar.getInstance(), foreground);
         return wrapper;
@@ -212,8 +256,8 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
         Bitmap flattenBG = iconFactory.createScaledBitmap(background,
                 BaseIconFactory.MODE_HARDWARE_WITH_SHADOW);
 
-        // Only pass theme info if mono-icon is enabled
-        AnimationInfo themeInfo = iconFactory.getThemeController() != null ? mThemeInfo : null;
+        // Preserve animated monochrome layers for independently themed Prime surfaces.
+        AnimationInfo themeInfo = mThemeInfo;
         Bitmap themeBG = themeInfo == null ? null : iconFactory.getWhiteShadowLayer();
         return new ClockBitmapInfo(bitmap, color, normalizationScale,
                 mAnimationInfo, flattenBG, themeInfo, themeBG);
@@ -259,12 +303,13 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
         }
 
         boolean applyTime(Calendar time, LayerDrawable foregroundDrawable) {
+            time.setTimeZone(TimeZone.getDefault());
             time.setTimeInMillis(System.currentTimeMillis());
 
             // We need to rotate by the difference from the default time if one is specified.
-            int convertedHour = (time.get(Calendar.HOUR) + (12 - defaultHour)) % 12;
-            int convertedMinute = (time.get(Calendar.MINUTE) + (60 - defaultMinute)) % 60;
-            int convertedSecond = (time.get(Calendar.SECOND) + (60 - defaultSecond)) % 60;
+            int convertedHour = Math.floorMod(time.get(Calendar.HOUR) - defaultHour, 12);
+            int convertedMinute = Math.floorMod(time.get(Calendar.MINUTE) - defaultMinute, 60);
+            int convertedSecond = Math.floorMod(time.get(Calendar.SECOND) - defaultSecond, 60);
 
             boolean invalidate = false;
             if (hourLayerIndex != INVALID_VALUE) {
@@ -342,7 +387,7 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
             ClockIconDrawable.ClockConstantState cs = new ClockIconDrawable.ClockConstantState(
                     this, themedFgColor, boundsOffset, info, bg, bgFilter);
             FastBitmapDrawable d = cs.newDrawable();
-            applyFlags(context, d, creationFlags, null);
+            applyFlags(context, d, creationFlags, badgeShape);
             return d;
         }
 
@@ -367,6 +412,7 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
     private static class ClockIconDrawable extends FastBitmapDrawable implements Runnable {
 
         private final Calendar mTime = Calendar.getInstance();
+        private final Rect mVisibleRect = new Rect();
 
         private final float mBoundsOffset;
         private final AnimationInfo mAnimInfo;
@@ -458,6 +504,7 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
 
         @Override
         public void run() {
+            if (!shouldTick()) return;
             if (mAnimInfo.applyTime(mTime, mFG)) {
                 invalidateSelf();
             } else {
@@ -476,14 +523,26 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
             return result;
         }
 
-        private void reschedule() {
-            if (!isVisible()) {
-                return;
+        private boolean shouldTick() {
+            if (!isVisible() || getCallback() == null) return false;
+            // RecyclerView can retain off-screen cells and the workspace can retain
+            // neighbouring pages. Do not wake their drawable just because it is attached.
+            if (getCallback() instanceof View) {
+                View host = (View) getCallback();
+                return host.isAttachedToWindow() && host.isShown() && host.getWindowVisibility() == View.VISIBLE
+                        && host.getGlobalVisibleRect(mVisibleRect);
             }
+            return true;
+        }
+
+        private void reschedule() {
             unscheduleSelf(this);
-            final long upTime = SystemClock.uptimeMillis();
-            final long step = TICK_MS; /* tick every 200 ms */
-            scheduleSelf(this, upTime - ((upTime % step)) + step);
+            if (!shouldTick()) return;
+            final long step = mAnimInfo.secondLayerIndex == INVALID_VALUE
+                    ? TimeUnit.MINUTES.toMillis(1) : TICK_MS;
+            // Align with wall-clock boundaries, not uptime boundaries.
+            final long delay = step - Math.floorMod(System.currentTimeMillis(), step);
+            scheduleSelf(this, SystemClock.uptimeMillis() + delay);
         }
 
         @Override
