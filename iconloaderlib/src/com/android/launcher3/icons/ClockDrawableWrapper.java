@@ -36,7 +36,8 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 
@@ -71,8 +72,7 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
     public static final int MODE_SECONDS = 2;
     private static final int NO_COLOR = -1;
 
-    // Time after which the clock icon should check for an update. The actual invalidate
-    // will only happen in case of any change.
+    // Refresh second-hand clocks at wall-clock second boundaries.
     public static final long TICK_MS = TimeUnit.SECONDS.toMillis(1);
 
     private static final String LAUNCHER_PACKAGE = "com.android.launcher3";
@@ -411,8 +411,12 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
 
     private static class ClockIconDrawable extends FastBitmapDrawable implements Runnable {
 
+        // Drive ticks on the UI looper rather than through Drawable.Callback's
+        // scheduleDrawable/verifyDrawable path (which varies across surfaces).
+        private static final Handler CLOCK_HANDLER = new Handler(Looper.getMainLooper());
+
         private final Calendar mTime = Calendar.getInstance();
-        private final Rect mVisibleRect = new Rect();
+        private boolean mTickScheduled;
 
         private final float mBoundsOffset;
         private final AnimationInfo mAnimInfo;
@@ -479,7 +483,7 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
             mFG.draw(canvas);
             canvas.restoreToCount(saveCount);
 
-            reschedule();
+            scheduleAfterDraw();
         }
 
         @Override
@@ -504,45 +508,62 @@ public class ClockDrawableWrapper extends CustomAdaptiveIconDrawable implements 
 
         @Override
         public void run() {
-            if (!shouldTick()) return;
-            if (mAnimInfo.applyTime(mTime, mFG)) {
+            mTickScheduled = false;
+            Drawable.Callback callback = getCallback();
+            if (callback == null) return;
+
+            if (callback instanceof View) {
+                View host = (View) callback;
+                if (!host.isAttachedToWindow() || !host.isShown()
+                        || host.getWindowVisibility() != View.VISIBLE) return;
+                // Invalidate the host directly: a TextView or a custom drawer
+                // surface may not forward a compound drawable's invalidation.
+                // Re-arm only once this icon is actually drawn again. A retained,
+                // clipped or hidden page can therefore have at most one pending tick.
+                host.invalidate();
+            } else if (isVisible()) {
                 invalidateSelf();
-            } else {
-                reschedule();
             }
         }
 
         @Override
         public boolean setVisible(boolean visible, boolean restart) {
             boolean result = super.setVisible(visible, restart);
-            if (visible) {
-                reschedule();
-            } else {
-                unscheduleSelf(this);
+            if (!visible) {
+                CLOCK_HANDLER.removeCallbacks(this);
+                mTickScheduled = false;
+            } else if (result || restart) {
+                // A previously hidden page may reuse its hardware display list.
+                // Force a fresh draw so it resumes ticking without rebinding.
+                Drawable.Callback callback = getCallback();
+                if (callback instanceof View) {
+                    ((View) callback).invalidate();
+                } else {
+                    invalidateSelf();
+                }
             }
             return result;
         }
 
-        private boolean shouldTick() {
-            if (!isVisible() || getCallback() == null) return false;
-            // RecyclerView can retain off-screen cells and the workspace can retain
-            // neighbouring pages. Do not wake their drawable just because it is attached.
-            if (getCallback() instanceof View) {
-                View host = (View) getCallback();
-                return host.isAttachedToWindow() && host.isShown() && host.getWindowVisibility() == View.VISIBLE
-                        && host.getGlobalVisibleRect(mVisibleRect);
+        private void scheduleAfterDraw() {
+            // A draw is the authoritative signal that a clock is being rendered.
+            // Avoid global-visible-rect checks during page transitions, and never
+            // postpone a pending tick when the view is drawn repeatedly.
+            if (mTickScheduled) return;
+            Drawable.Callback callback = getCallback();
+            if (callback == null) return;
+            if (callback instanceof View) {
+                View host = (View) callback;
+                if (!host.isAttachedToWindow() || !host.isShown()
+                        || host.getWindowVisibility() != View.VISIBLE) return;
+            } else if (!isVisible()) {
+                return;
             }
-            return true;
-        }
 
-        private void reschedule() {
-            unscheduleSelf(this);
-            if (!shouldTick()) return;
             final long step = mAnimInfo.secondLayerIndex == INVALID_VALUE
                     ? TimeUnit.MINUTES.toMillis(1) : TICK_MS;
-            // Align with wall-clock boundaries, not uptime boundaries.
             final long delay = step - Math.floorMod(System.currentTimeMillis(), step);
-            scheduleSelf(this, SystemClock.uptimeMillis() + delay);
+            mTickScheduled = CLOCK_HANDLER.postDelayed(this, delay);
         }
 
         @Override
